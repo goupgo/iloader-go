@@ -260,22 +260,33 @@ impl RemoteV3AnisetteProvider {
             warn!("Resetting anisette state");
             self.state = Some(AnisetteState::new());
         } else if self.state.is_none() {
-            if let Ok(Some(state)) = &self.storage.retrieve_data(storage_key) {
-                if let Ok(state) = plist::from_bytes(state) {
-                    info!("Loaded existing anisette state");
-                    self.state = Some(state);
-                } else {
-                    warn!("Failed to parse existing anisette state, starting fresh");
+            match self.storage.retrieve_data(storage_key) {
+                Ok(Some(data)) => match plist::from_bytes(&data) {
+                    Ok(state) => {
+                        info!("Loaded existing anisette state");
+                        self.state = Some(state);
+                    }
+                    Err(_) if self.windows_adi => {
+                        bail!("Saved Windows ADI state could not be decoded");
+                    }
+                    Err(_) => {
+                        warn!("Failed to parse existing anisette state, starting fresh");
+                        self.state = Some(AnisetteState::new());
+                    }
+                },
+                Err(_) if self.windows_adi => {
+                    bail!("Failed to read saved Windows ADI state from local storage");
+                }
+                Err(_) | Ok(None) => {
+                    info!("No existing anisette state found");
                     self.state = Some(AnisetteState::new());
                 }
-            } else {
-                info!("No existing anisette state found");
-                self.state = Some(AnisetteState::new());
             }
         }
 
         let state = self.state.as_mut().ok_or_report()?;
-        if !state.is_provisioned() {
+        let needs_provisioning = !state.is_provisioned();
+        if needs_provisioning {
             info!("Provisioning required...");
             Self::provision(
                 state,
@@ -291,7 +302,11 @@ impl RemoteV3AnisetteProvider {
         let mut writer = std::io::BufWriter::new(buf);
         plist::to_writer_xml(&mut writer, &state)?;
         self.storage
-            .store_data(storage_key, &writer.into_inner()?)?;
+            .store_data(storage_key, &writer.into_inner()?)
+            .context("Failed to save Anisette state to local storage")?;
+        if needs_provisioning && self.windows_adi {
+            info!("Saved new Windows ADI state");
+        }
 
         Ok(state)
     }
