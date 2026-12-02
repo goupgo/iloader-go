@@ -228,6 +228,19 @@ impl GrandSlam {
         additional_headers: Option<HeaderMap>,
         retry_limit: Option<u32>,
     ) -> Result<Dictionary, Report> {
+        let (response, _) = self
+            .plist_request_with_headers(url, body, additional_headers, retry_limit)
+            .await?;
+        Ok(response)
+    }
+
+    pub(crate) async fn plist_request_with_headers(
+        &self,
+        url: &str,
+        body: &Dictionary,
+        additional_headers: Option<HeaderMap>,
+        retry_limit: Option<u32>,
+    ) -> Result<(Dictionary, HeaderMap), Report> {
         let result = self
             .post(url)?
             .headers(
@@ -248,7 +261,7 @@ impl GrandSlam {
                     "Received 429 Too Many Requests, retrying request ({} retries left)",
                     retries
                 );
-                return Box::pin(self.plist_request(
+                return Box::pin(self.plist_request_with_headers(
                     url,
                     body,
                     additional_headers,
@@ -270,6 +283,7 @@ impl GrandSlam {
             bail!("{diagnostic}");
         }
 
+        let headers = result.headers().clone();
         let resp = result
             .error_for_status()
             .context("Received error response from grandslam")?
@@ -290,7 +304,7 @@ impl GrandSlam {
                     .attach(pretty_print_dictionary(&dict))
             })?;
 
-        Ok(response_plist)
+        Ok((response_plist, headers))
     }
 
     fn base_headers(

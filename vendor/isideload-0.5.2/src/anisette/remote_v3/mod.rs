@@ -28,6 +28,9 @@ use crate::util::storage::{SideloadingStorage, new_storage};
 
 pub const DEFAULT_ANISETTE_V3_URL: &str = "https://ani.iloader.app";
 pub const ANISETTE_STATE_KEY: &str = "anisette_state";
+pub const WINDOWS_ADI_STATE_KEY: &str = "anisette_state_windows_loopback";
+const WINDOWS_ADI_URL: &str = "http://127.0.0.1:6971";
+const ROUTING_HEADER: &str = "X-Apple-I-MD-RINFO";
 
 pub struct RemoteV3AnisetteProvider {
     pub state: Option<AnisetteState>,
@@ -37,6 +40,7 @@ pub struct RemoteV3AnisetteProvider {
     client: reqwest_middleware::ClientWithMiddleware,
     websocket_proxy: Option<String>,
     client_info_override: Option<AnisetteClientInfo>,
+    windows_adi: bool,
 }
 
 impl RemoteV3AnisetteProvider {
@@ -59,6 +63,7 @@ impl RemoteV3AnisetteProvider {
             client: Self::build_reqwest_client(None)?,
             websocket_proxy: None,
             client_info_override: None,
+            windows_adi: false,
         })
     }
 
@@ -107,6 +112,26 @@ impl RemoteV3AnisetteProvider {
     pub fn set_serial_number(mut self, serial_number: String) -> RemoteV3AnisetteProvider {
         self.serial_number = serial_number;
         self
+    }
+
+    #[cfg(not(feature = "wasm"))]
+    pub fn use_loopback_windows_adi(mut self) -> Result<Self, Report> {
+        if self.url.trim_end_matches('/') != WINDOWS_ADI_URL {
+            bail!("Windows ADI mode requires its loopback URL");
+        }
+        self.url = WINDOWS_ADI_URL.to_owned();
+        self.client_info_override = None;
+        self.websocket_proxy = None;
+        self.client = MwClientBuilder::new(
+            ClientBuilder::new()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(std::time::Duration::from_secs(55))
+                .build()?,
+        )
+        .build();
+        self.windows_adi = true;
+        Ok(self)
     }
 
     pub fn set_client_info_override(
@@ -176,16 +201,26 @@ impl RemoteV3AnisetteProvider {
             body["md_lu"] = serde_json::Value::String(hex::encode(state.get_md_lu()));
         }
 
-        let headers = self
+        let response = self
             .client
             .post(format!("{}/v3/get_headers", self.url))
             .header(CONTENT_TYPE, "application/json")
             .body(body.to_string())
             .send()
             .await?
-            .error_for_status()?
-            .json::<AnisetteHeaders>()
-            .await?;
+            .error_for_status()?;
+
+        let headers = if self.windows_adi {
+            let mut data = response.json::<serde_json::Value>().await?;
+            if let Some(fields) = data.as_object_mut()
+                && !fields.contains_key("result")
+            {
+                fields.insert("result".into(), "Headers".into());
+            }
+            serde_json::from_value(data)?
+        } else {
+            response.json::<AnisetteHeaders>().await?
+        };
 
         match headers {
             AnisetteHeaders::Headers {
@@ -216,11 +251,16 @@ impl RemoteV3AnisetteProvider {
         gs: &Arc<GrandSlam>,
         force_reset: bool,
     ) -> Result<&mut AnisetteState, Report> {
+        let storage_key = if self.windows_adi {
+            WINDOWS_ADI_STATE_KEY
+        } else {
+            ANISETTE_STATE_KEY
+        };
         if force_reset {
             warn!("Resetting anisette state");
             self.state = Some(AnisetteState::new());
         } else if self.state.is_none() {
-            if let Ok(Some(state)) = &self.storage.retrieve_data(ANISETTE_STATE_KEY) {
+            if let Ok(Some(state)) = &self.storage.retrieve_data(storage_key) {
                 if let Ok(state) = plist::from_bytes(state) {
                     info!("Loaded existing anisette state");
                     self.state = Some(state);
@@ -237,15 +277,21 @@ impl RemoteV3AnisetteProvider {
         let state = self.state.as_mut().ok_or_report()?;
         if !state.is_provisioned() {
             info!("Provisioning required...");
-            Self::provision(state, gs, &self.url, self.websocket_proxy.as_deref())
-                .await
-                .context("Failed to provision")?;
+            Self::provision(
+                state,
+                gs,
+                &self.url,
+                self.websocket_proxy.as_deref(),
+                self.windows_adi,
+            )
+            .await
+            .context("Failed to provision")?;
         }
         let buf = Vec::new();
         let mut writer = std::io::BufWriter::new(buf);
         plist::to_writer_xml(&mut writer, &state)?;
         self.storage
-            .store_data(ANISETTE_STATE_KEY, &writer.into_inner()?)?;
+            .store_data(storage_key, &writer.into_inner()?)?;
 
         Ok(state)
     }
@@ -280,6 +326,7 @@ impl RemoteV3AnisetteProvider {
         gs: &Arc<GrandSlam>,
         url: &str,
         proxy_url: Option<&str>,
+        windows_adi: bool,
     ) -> Result<(), Report> {
         let start_provisioning = gs.get_url("midStartProvisioning")?;
         let end_provisioning = gs.get_url("midFinishProvisioning")?;
@@ -368,8 +415,8 @@ impl RemoteV3AnisetteProvider {
                         }
                     });
 
-                    let response = gs
-                        .plist_request(
+                    let (response, response_headers) = gs
+                        .plist_request_with_headers(
                             &end_provisioning,
                             &body,
                             Some(Self::provisioning_headers(state).await?),
@@ -378,18 +425,29 @@ impl RemoteV3AnisetteProvider {
                         .await
                         .context("Failed to send end provisioning request")?;
 
-                    ws.send_text(
-                        serde_json::json!({
-                            "ptm": response
-                                .get_str("ptm")
-                                .context("End provisioning response missing ptm")?,
-                            "tk": response
-                                .get_str("tk")
-                                .context("End provisioning response missing tk")?,
-                        })
-                        .to_string()
-                        .into(),
-                    )
+                    let mut finish_data = serde_json::json!({
+                        "ptm": response
+                            .get_str("ptm")
+                            .context("End provisioning response missing ptm")?,
+                        "tk": response
+                            .get_str("tk")
+                            .context("End provisioning response missing tk")?,
+                    });
+                    if windows_adi {
+                        let routing = [ROUTING_HEADER, "routing-info"]
+                            .iter()
+                            .find_map(|key| {
+                                let value = response.get(*key)?;
+                                value.as_unsigned_integer().or_else(|| {
+                                    value.as_string()?.parse::<u64>().ok()
+                                })
+                            })
+                            .or_else(|| response_headers.get(ROUTING_HEADER)?.to_str().ok()?.parse().ok())
+                            .filter(|routing| *routing != 0)
+                            .context("Apple response omitted valid Windows ADI routing info")?;
+                        finish_data[ROUTING_HEADER] = routing.to_string().into();
+                    }
+                    ws.send_text(finish_data.to_string().into())
                     .await
                     .context("Failed to send start provisioning data")?;
                 }
@@ -398,6 +456,9 @@ impl RemoteV3AnisetteProvider {
                     ws.close().await?;
                     info!("Provisioning successful");
                     break;
+                }
+                ProvisioningMessage::ProvisioningError => {
+                    bail!("Anisette server reported a provisioning error");
                 }
                 ProvisioningMessage::Timeout => bail!("Anisette provisioning timed out"),
                 ProvisioningMessage::InvalidIdentifier => {
@@ -429,6 +490,7 @@ enum ProvisioningMessage {
     GiveStartProvisioningData,
     GiveEndProvisioningData { cpim: String },
     ProvisioningSuccess { adi_pb: String },
+    ProvisioningError,
     Timeout,
     InvalidIdentifier,
     StartProvisioningError { message: String },

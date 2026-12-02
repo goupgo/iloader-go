@@ -1,6 +1,9 @@
 use futures::FutureExt;
 use isideload::{
-    anisette::{AnisetteClientInfo, remote_v3::RemoteV3AnisetteProvider},
+    anisette::{
+        AnisetteClientInfo,
+        remote_v3::{ANISETTE_STATE_KEY, RemoteV3AnisetteProvider, WINDOWS_ADI_STATE_KEY},
+    },
     auth::apple_account::{AppleAccount, TwoFactorCallbackParams, TwoFactorCallbackResponse},
     dev::{
         app_ids::{AppIdsApi, ListAppIdsResponse},
@@ -136,27 +139,26 @@ pub fn invalidate_account(sideloader_state: State<'_, SideloaderMutex>) {
 
 #[tauri::command]
 pub fn reset_anisette_state() -> Result<bool, AppError> {
-    let state_entry = Entry::new("iloader", "anisette_state").map_err(|e| {
-        AppError::KeyringWithMessage(
-            "Failed to create keyring entry for anisette".into(),
-            e.to_string(),
-        )
-    })?;
-
-    match state_entry.delete_credential() {
-        Ok(_) => {
-            debug!("Anisette state deleted from keyring.");
-            Ok(true)
+    let mut deleted = false;
+    for key in [ANISETTE_STATE_KEY, WINDOWS_ADI_STATE_KEY] {
+        let entry = Entry::new("iloader", key).map_err(|e| {
+            AppError::KeyringWithMessage(
+                "Failed to create keyring entry for anisette".into(),
+                e.to_string(),
+            )
+        })?;
+        match entry.delete_credential() {
+            Ok(_) => deleted = true,
+            Err(keyring::Error::NoEntry) => {}
+            Err(e) => {
+                return Err(AppError::KeyringWithMessage(
+                    "Failed to delete anisette state".into(),
+                    e.to_string(),
+                ));
+            }
         }
-        Err(keyring::Error::NoEntry) => {
-            debug!("No existing anisette state found in keyring, nothing to delete.");
-            Ok(false)
-        }
-        Err(e) => Err(AppError::KeyringWithMessage(
-            "Failed to delete anisette state".into(),
-            e.to_string(),
-        )),
     }
+    Ok(deleted)
 }
 
 async fn login(
@@ -198,20 +200,22 @@ async fn login(
         anisette_server
     };
 
+    let mut provider = RemoteV3AnisetteProvider::default()?
+        .set_storage(create_sideloading_storage(app)?)
+        .set_url(&anisette_url);
+    if anisette_url.trim_end_matches('/') == "http://127.0.0.1:6971" {
+        provider = provider.use_loopback_windows_adi()?;
+    } else {
+        provider = provider.set_client_info_override(Some(AnisetteClientInfo {
+            client_info:
+                "<MacBookPro17,1> <Mac OS X;27.2.1;26B131> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
+                    .to_string(),
+            user_agent: "akd/1.0 CFNetwork/3896.200.61 Darwin/27.2.0".to_string(),
+        }));
+    }
+
     let mut account = AppleAccount::builder(&email.to_lowercase())
-        .anisette_provider(
-            RemoteV3AnisetteProvider::default()?
-                .set_serial_number("0".to_string())
-                .set_storage(create_sideloading_storage(app)?)
-                // just temporary while waiting for the anisette servers to start reporting this
-                .set_client_info_override(Some(AnisetteClientInfo {
-                    client_info:
-                        "<MacBookPro17,1> <Mac OS X;27.2.1;26B131> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
-                            .to_string(),
-                    user_agent: "akd/1.0 CFNetwork/3896.200.61 Darwin/27.2.0".to_string(),
-                }))
-                .set_url(&anisette_url),
-        )
+        .anisette_provider(provider)
         .login(password, Box::new(tfa_closure))
         .await?;
 
