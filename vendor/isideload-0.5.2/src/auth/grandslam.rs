@@ -28,6 +28,7 @@ async fn finish_provisioning_rejection(mut response: reqwest::Response) -> Strin
     use std::time::Duration;
 
     const MAX_BYTES: usize = 16 * 1024;
+    let status = response.status().as_u16();
     let body = tokio::time::timeout(Duration::from_secs(4), async {
         let mut body = Vec::new();
         while let Some(chunk) = response.chunk().await? {
@@ -48,7 +49,7 @@ async fn finish_provisioning_rejection(mut response: reqwest::Response) -> Strin
     };
 
     let code = code.map_or_else(|| "unavailable".to_owned(), |code| code.to_string());
-    format!("GrandSlam finishMachineProvisioning: HTTP 401; body={format}; apple_code={code}")
+    format!("GrandSlam finishMachineProvisioning: HTTP {status}; body={format}; apple_code={code}")
 }
 
 #[cfg(not(feature = "wasm"))]
@@ -276,7 +277,7 @@ impl GrandSlam {
         #[cfg(not(feature = "wasm"))]
         if url == FINISH_PROVISIONING_URL
             && result.url().as_str() == FINISH_PROVISIONING_URL
-            && result.status() == reqwest::StatusCode::UNAUTHORIZED
+            && (result.status().is_client_error() || result.status().is_server_error())
         {
             let diagnostic = finish_provisioning_rejection(result).await;
             warn!("{diagnostic}");
