@@ -121,6 +121,10 @@ pub enum AnisetteDataResponse {
 pub trait AnisetteProvider {
     async fn get_anisette_data(&self) -> Result<AnisetteDataResponse, Report>;
 
+    fn refresh_before_app_token(&self) -> bool {
+        false
+    }
+
     async fn resync(&self, _sim: &str) -> Result<AnisetteDataResponse, Report> {
         Err(report!("anisette resync not supported by this provider"))
     }
@@ -192,6 +196,17 @@ impl AnisetteDataGenerator {
     pub async fn get_client_info(&self) -> Result<AnisetteClientInfo, Report> {
         let provider = self.provider.read().await;
         provider.get_client_info().await
+    }
+
+    pub(crate) async fn get_app_token_data(
+        &mut self,
+        gs: Arc<GrandSlam>,
+    ) -> Result<Arc<AnisetteData>, Report> {
+        if self.provider.read().await.refresh_before_app_token() {
+            tracing::info!(target: "private_diagnostics", stage = "app_token_anisette_refresh");
+            self.data = None;
+        }
+        self.get_anisette_data(gs).await
     }
 
     /// Perform a login anisette resync with the server, returning corrected data.

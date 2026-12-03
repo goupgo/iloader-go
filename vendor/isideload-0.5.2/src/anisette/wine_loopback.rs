@@ -55,6 +55,10 @@ impl WineLoopbackProvider {
 
 #[async_trait::async_trait]
 impl AnisetteProvider for WineLoopbackProvider {
+    fn refresh_before_app_token(&self) -> bool {
+        true
+    }
+
     async fn get_anisette_data(&self) -> Result<AnisetteDataResponse, Report> {
         let fields = self.fetch::<WineHeaders>("/").await?;
         let required = [

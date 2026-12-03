@@ -926,9 +926,9 @@ impl AppleAccount {
 
         let anisette_data = self
             .anisette_generator
-            .get_anisette_data(self.grandslam_client.clone())
+            .get_app_token_data(self.grandslam_client.clone())
             .await
-            .context("Failed to get anisette data for login")?;
+            .context("Failed to get anisette data for app token")?;
 
         let spd = self
             .spd
@@ -970,6 +970,7 @@ impl AppleAccount {
             }
         });
 
+        tracing::info!(target: "private_diagnostics", stage = "apple_app_token_request");
         let resp = self
             .grandslam_client
             .plist_request(&gs_service_url, &request, None, self.err_429_retries)
