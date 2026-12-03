@@ -33,8 +33,8 @@ export const ErrorProvider: React.FC<{ children: React.ReactNode }> = ({
   const [moreDetailsOpen, setMoreDetailsOpen] = useState<boolean>(false);
   const [suggestions, setSuggestions] = useState<string[]>([]);
   const [anisetteServer] = useStore<string>(
-    "anisetteServer3-1",
-    "mac-ani.jkcoxson.com",
+    "privateAnisetteServer",
+    "http://127.0.0.1:6972",
   );
   const { platform } = usePlatform();
 

@@ -22,27 +22,9 @@ type SettingsProps = {
   checkKeyring: () => Promise<void>;
 };
 
-// TODO: Fetch anisette list from server
-// Old android servers
-// let anisetteServers = [
-//   ["ani.sidestore.io", "SideStore (.io)"],
-//   ["ani.stikstore.app", "StikStore"],
-//   ["ani.sidestore.app", "SideStore (.app)"],
-//   ["ani.sidestore.zip", "SideStore (.zip)"],
-//   ["ani.846969.xyz", "SideStore (.xyz)"],
-//   ["ani.neoarz.xyz", "neoarz"],
-//   ["ani.xu30.top", "SteX"],
-//   ["anisette.wedotstud.io", "WE. Studio"],
-// ];
-// new mac/windows servers
-let anisetteServers = [
-  ["mac-ani.jkcoxson.com", "Jkcoxson"],
-  ["ani.iloader.app", "iloader"],
-  ["new.ani.sidestore.io", "SideStore (.io)"],
-  ["ani3.stikstore.app", "StikStore"],
-  // works ~50% of the time, and doesn't work with SMS 2FA
-  // ["ani.jkcoxson.com", "Jkcoxson (Windows)"],
-  // ["ani2.stikstore.app", "StikStore (Windows)"],
+const anisetteOptions = [
+  { value: "http://127.0.0.1:6972", label: "Dadoum (WSL)" },
+  { value: "http://127.0.0.1:6971", label: "AutoSign Windows ADI (WSL)" },
 ];
 
 export const Settings = ({
@@ -54,8 +36,8 @@ export const Settings = ({
 }: SettingsProps) => {
   const { t } = useTranslation();
   const [anisetteServer, setAnisetteServer] = useStore<string>(
-    "anisetteServer3-1",
-    "mac-ani.jkcoxson.com",
+    "privateAnisetteServer",
+    "http://127.0.0.1:6972",
   );
 
   const [overrideKeyring, setOverrideKeyring] = useStore<boolean>(
@@ -72,10 +54,6 @@ export const Settings = ({
   const { err } = useError();
   const { confirm } = useDialog();
 
-  const anisetteOptions = anisetteServers.map(([value, label]) => ({
-    value,
-    label,
-  }));
   const logLevelOptions = [
     // { value: String(LogLevel.Trace), label: "Trace" },
     { value: String(LogLevel.Debug), label: t("settings.debug") },
@@ -127,7 +105,7 @@ export const Settings = ({
           value={anisetteServer}
           onChange={setAnisetteServer}
           allowCustom
-          defaultCustomValue="ani.yourserver.com"
+          defaultCustomValue="http://127.0.0.1:6973"
           customPlaceholder={t("settings.custom_anisette_placeholder")}
           customLabel={t("settings.custom_anisette")}
           customToggleLabel={t("settings.use_custom_anisette")}

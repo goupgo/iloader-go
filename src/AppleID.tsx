@@ -15,24 +15,21 @@ const storePromise = load("data.json");
 export const AppleID = ({
   loggedInAs,
   setLoggedInAs,
-  noKeyringAvailable,
 }: {
   loggedInAs: string | null;
   setLoggedInAs: (id: string | null) => void;
-  noKeyringAvailable: boolean;
 }) => {
   const { t } = useTranslation();
   const [storedIds, setStoredIds] = useState<string[]>([]);
   const [forceUpdateIds, setForceUpdateIds] = useState<number>(0);
   const [emailInput, setEmailInput] = useState<string>("");
   const [passwordInput, setPasswordInput] = useState<string>("");
-  const [saveCredentials, setSaveCredentials] = useState<boolean>(false);
   const [tfaOpen, setTfaOpen] = useState<boolean>(false);
   const [tfaCode, setTfaCode] = useState<string>("");
   const [addAccountOpen, setAddAccountOpen] = useState<boolean>(false);
   const [anisetteServer] = useStore<string>(
-    "anisetteServer3-1",
-    "mac-ani.jkcoxson.com",
+    "privateAnisetteServer",
+    "http://127.0.0.1:6972",
   );
   const [certs, setCerts] = useState<Certificate[] | null>(null);
   const [selectedSerials, setSelectedSerials] = useState<string[]>([]);
@@ -136,28 +133,6 @@ export const AppleID = ({
                 <div key={id} className="stored">
                   <div className="stored-email">{id}</div>
                   <div className="action-row">
-                    {!loggedInAs && (
-                      <button
-                        type="button"
-                        className="action-button primary"
-                        onClick={() => {
-                          let promise = async () => {
-                            await invoke("login_stored", {
-                              email: id,
-                              anisetteServer,
-                            });
-                            setForceUpdateIds((v) => v + 1);
-                          };
-                          toast.promise(promise, {
-                            loading: t("apple_id.logging_in"),
-                            success: t("apple_id.logged_in_success"),
-                            error: (e) => err(t("apple_id.login_failed"), e),
-                          });
-                        }}
-                      >
-                        {t("apple_id.sign_in")}
-                      </button>
-                    )}
                     <button
                       type="button"
                       className="action-button danger"
@@ -197,6 +172,7 @@ export const AppleID = ({
             {storedIds.length > 0 && <h3>{t("apple_id.new_login")}</h3>}
             <form
               className="credentials"
+              autoComplete="off"
               onSubmit={async (e) => {
                 e.preventDefault();
                 if (!emailInput || !passwordInput) {
@@ -208,12 +184,15 @@ export const AppleID = ({
                 //   return;
                 // }
                 let promise = async () => {
-                  await invoke("login_new", {
-                    email: emailInput,
-                    password: passwordInput,
-                    saveCredentials: saveCredentials,
-                    anisetteServer,
-                  });
+                  try {
+                    await invoke("login_new", {
+                      email: emailInput,
+                      password: passwordInput,
+                      anisetteServer,
+                    });
+                  } finally {
+                    setPasswordInput("");
+                  }
                   setForceUpdateIds((v) => v + 1);
                 };
                 toast.promise(promise, {
@@ -235,23 +214,6 @@ export const AppleID = ({
                 value={passwordInput}
                 onChange={(e) => setPasswordInput(e.target.value)}
               />
-              {noKeyringAvailable ? (
-                <p className="settings-hint credentials-warning">
-                  {t("apple_id.no_keyring_available")}
-                </p>
-              ) : (
-                <div className="save-credentials">
-                  <input
-                    type="checkbox"
-                    id="save-credentials"
-                    checked={saveCredentials}
-                    onChange={(e) => setSaveCredentials(e.target.checked)}
-                  />
-                  <label htmlFor="save-credentials">
-                    {t("apple_id.save_credentials")}
-                  </label>
-                </div>
-              )}
               <button type="submit">{t("apple_id.login")}</button>
               {addAccountOpen && storedIds.length > 0 && (
                 <button

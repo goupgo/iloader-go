@@ -5,7 +5,7 @@ use plist_macro::{plist, plist_to_xml_string};
 use reqwest::header::{HeaderMap, HeaderValue};
 use rootcause::prelude::*;
 use serde::de::DeserializeOwned;
-use tracing::{error, warn};
+use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::{
@@ -130,21 +130,10 @@ impl DeveloperSession {
         let response_code = dict.get("resultCode").and_then(|v| v.as_signed_integer());
         let mut server_error: Option<SideloadError> = None;
         if let Some(code) = response_code {
+            info!(target: "private_diagnostics", id = %self.client.diagnostic_id,
+                stage = "apple_developer_result", apple_code = code);
             if code != 0 {
-                let result_string = dict
-                    .get("resultString")
-                    .and_then(|v| v.as_string())
-                    .unwrap_or("No error message given.");
-                let user_string = dict
-                    .get("userString")
-                    .and_then(|v| v.as_string())
-                    .unwrap_or(result_string);
-                server_error = Some(SideloadError::DeveloperError(code, user_string.to_string()));
-
-                error!(
-                    "Developer request returned error code {}: {} ({})",
-                    code, user_string, result_string
-                );
+                server_error = Some(SideloadError::DeveloperError(code, "Apple rejected the developer request".to_owned()));
             }
         } else {
             warn!("No resultCode in developer request response");

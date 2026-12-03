@@ -24,7 +24,7 @@ use serde_json::Value;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Listener, State, Window};
 use tauri_plugin_store::StoreExt;
-use tracing::debug;
+use tracing::info;
 
 use crate::{
     error::AppError,
@@ -40,61 +40,10 @@ pub async fn login_new(
     email: String,
     password: String,
     anisette_server: String,
-    save_credentials: bool,
 ) -> Result<(), AppError> {
     let account = login(&handle, window, &email, &password, anisette_server).await?;
     let mut sideloader_guard = sideloader_state.lock().unwrap();
     *sideloader_guard = Some(account);
-
-    if save_credentials {
-        let pass_entry = Entry::new("iloader", &email).map_err(|e| {
-            AppError::KeyringWithMessage(
-                "Failed to create entry for credentials".into(),
-                e.to_string(),
-            )
-        })?;
-        pass_entry.set_password(&password).map_err(|e| {
-            AppError::KeyringWithMessage("Failed to save credentials".into(), e.to_string())
-        })?;
-        let store = handle
-            .store("data.json")
-            .map_err(|e| AppError::Misc(format!("Failed to get store: {:?}", e)))?;
-        let mut existing_ids = store
-            .get("ids")
-            .unwrap_or_else(|| Value::Array(vec![]))
-            .as_array()
-            .cloned()
-            .unwrap_or_else(std::vec::Vec::new);
-        let value = Value::String(email.clone());
-        if !existing_ids.contains(&value) {
-            existing_ids.push(value);
-        }
-        store.set("ids", Value::Array(existing_ids));
-    }
-    Ok(())
-}
-
-#[tauri::command]
-pub async fn login_stored(
-    handle: AppHandle,
-    window: Window,
-    email: String,
-    anisette_server: String,
-    sideloader_state: State<'_, SideloaderMutex>,
-) -> Result<(), AppError> {
-    let pass_entry = Entry::new("iloader", &email).map_err(|e| {
-        AppError::KeyringWithMessage(
-            "Failed to create keyring entry for credentials".to_string(),
-            e.to_string(),
-        )
-    })?;
-    let password = pass_entry.get_password().map_err(|e| {
-        AppError::KeyringWithMessage("Failed to get credentials".to_string(), e.to_string())
-    })?;
-    let account = login(&handle, window, &email, &password, anisette_server).await?;
-    let mut sideloader_guard = sideloader_state.lock().unwrap();
-    *sideloader_guard = Some(account);
-
     Ok(())
 }
 
@@ -161,6 +110,41 @@ pub fn reset_anisette_state() -> Result<bool, AppError> {
     Ok(deleted)
 }
 
+fn local_anisette_url(input: &str) -> Result<String, AppError> {
+    let rejected =
+        || AppError::Anisette("Enter a local Anisette URL such as http://127.0.0.1:6972".into());
+    let input = input.trim().trim_end_matches('/');
+    let port = input
+        .strip_prefix("http://127.0.0.1:")
+        .and_then(|port| port.parse::<u16>().ok())
+        .filter(|port| *port != 0)
+        .ok_or_else(rejected)?;
+    Ok(format!("http://127.0.0.1:{port}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::local_anisette_url;
+
+    #[test]
+    fn private_anisette_accepts_only_ipv4_loopback_and_a_port() {
+        assert_eq!(
+            local_anisette_url("http://127.0.0.1:6971/").unwrap(),
+            "http://127.0.0.1:6971"
+        );
+        for url in [
+            "https://ani.iloader.app",
+            "http://127.0.0.1:6972/path",
+            "http://127.0.0.1:6972?token=x",
+            "http://127.0.0.1:6972@other.test",
+            "http://127.0.0.1:0",
+            "http://192.168.1.2:6972",
+        ] {
+            assert!(local_anisette_url(url).is_err());
+        }
+    }
+}
+
 async fn login(
     app: &AppHandle,
     window: Window,
@@ -170,36 +154,42 @@ async fn login(
 ) -> Result<Sideloader<MaxCertsCallbackBox, ExtensionsBehaviorCallbackBox>, AppError> {
     let tfa_closure = {
         let window_clone = window.clone();
-        move |params: TwoFactorCallbackParams| {
+        move |_params: TwoFactorCallbackParams| {
             let window_clone = window_clone.clone();
 
             async move {
-                window_clone
-                    .emit("2fa-required", params)
-                    .context("Failed to emit 2fa-required event")?;
-
+                info!(target: "private_diagnostics", stage = "two_factor_prompt");
                 let (tx, rx) = std::sync::mpsc::channel::<String>();
                 let handler_id = window_clone.listen("2fa-recieved", move |event| {
                     let code = event.payload();
                     let _ = tx.send(code.to_string());
                 });
 
-                let result = rx.recv_timeout(Duration::from_secs(120))?;
+                let result = async {
+                    window_clone
+                        .emit("2fa-required", ())
+                        .context("Failed to emit 2fa-required event")?;
+                    Ok::<_, Report>(
+                        tauri::async_runtime::spawn_blocking(move || {
+                            rx.recv_timeout(Duration::from_secs(120))
+                        })
+                        .await??,
+                    )
+                }
+                .await;
                 window_clone.unlisten(handler_id);
 
-                let code = result.trim_matches('"').to_string();
+                let code = result?.trim_matches('"').to_string();
                 Ok(TwoFactorCallbackResponse::SubmitCode(code))
             }
             .boxed()
         }
     };
 
-    let anisette_url = if !anisette_server.starts_with("http") {
-        format!("https://{}", anisette_server)
-    } else {
-        anisette_server
-    };
+    let anisette_url = local_anisette_url(&anisette_server)?;
 
+    info!(target: "private_diagnostics", stage = "local_anisette_selected",
+        peer = "local_anisette", url = %anisette_url);
     let mut provider = RemoteV3AnisetteProvider::default()?
         .set_storage(create_sideloading_storage(app)?)
         .set_url(&anisette_url);
@@ -216,14 +206,25 @@ async fn login(
 
     let mut account = AppleAccount::builder(&email.to_lowercase())
         .anisette_provider(provider)
+        .err_429_retries(None)
         .login(password, Box::new(tfa_closure))
-        .await?;
+        .await
+        .map_err(|_| {
+            AppError::Auth(
+                "Apple sign-in failed. Open the diagnostic log for the stage and response code."
+                    .into(),
+            )
+        })?;
 
-    debug!("Logged in");
+    info!(target: "private_diagnostics", stage = "apple_account_signed_in");
 
-    let dev_session = DeveloperSession::from_account(&mut account).await?;
+    let dev_session = DeveloperSession::from_account(&mut account)
+        .await
+        .map_err(|_| {
+            AppError::Auth("Apple developer session failed. Open the diagnostic log.".into())
+        })?;
 
-    debug!("Created developer session");
+    info!(target: "private_diagnostics", stage = "apple_developer_session_created");
 
     let max_certs_callback: MaxCertsCallbackBox =
         Box::new(move |certs: Vec<DevelopmentCertificate>| {
@@ -264,8 +265,6 @@ async fn login(
         ))
         .max_certs_behavior(MaxCertsBehavior::Prompt(max_certs_callback))
         .build();
-
-    debug!("Built sideloader");
 
     Ok(sideloader)
 }

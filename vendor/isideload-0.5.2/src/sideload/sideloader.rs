@@ -230,7 +230,7 @@ impl<C: MaxCertsCallback, E: ExtensionsBehaviorCallback> Sideloader<C, E> {
             callback(0.2).await;
         }
 
-        info!("Acquired provisioning profile");
+        info!(target: "private_diagnostics", stage = "installation_profile_received");
 
         app.bundle.write_info()?;
         for ext in app.bundle.app_extensions_mut() {
@@ -261,7 +261,7 @@ impl<C: MaxCertsCallback, E: ExtensionsBehaviorCallback> Sideloader<C, E> {
         .await
         .context("Failed to sign app")?;
 
-        info!("App signed!");
+        info!(target: "private_diagnostics", stage = "ipa_signed");
 
         Ok((app.bundle.bundle_dir.clone(), special))
     }

@@ -121,7 +121,7 @@ impl CertificateIdentity {
 
         let found = Self::find_matching(&pr, machine_name, developer_session, team).await;
         if let Ok(Some((cert, x509_cert))) = found {
-            info!("Found matching certificate");
+            info!(target: "private_diagnostics", stage = "signing_certificate_reused");
             return Ok(Self {
                 machine_id: cert.machine_id.clone().unwrap_or_default(),
                 machine_name: cert.machine_name.clone().unwrap_or_default(),
@@ -143,7 +143,7 @@ impl CertificateIdentity {
         )
         .await?;
 
-        info!("Successfully obtained certificate");
+        info!(target: "private_diagnostics", stage = "signing_certificate_received");
 
         Ok(Self {
             machine_id: cert.machine_id.clone().unwrap_or_default(),

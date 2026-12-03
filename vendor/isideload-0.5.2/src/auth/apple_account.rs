@@ -8,7 +8,7 @@ use crate::{
         builder::AppleAccountBuilder,
         grandslam::{GrandSlam, GrandSlamErrorChecker},
     },
-    util::plist::{PlistDataExtract, SensitivePlistAttachment},
+    util::plist::PlistDataExtract,
 };
 use aes::{
     Aes256,
@@ -421,8 +421,7 @@ impl AppleAccount {
             .context("Failed to read trusted device 2FA response text")?;
 
         let plist: Dictionary = plist::from_bytes(res.as_bytes())
-            .context("Failed to parse trusted device response plist")
-            .attach_with(|| res.clone())?;
+            .context("Failed to parse trusted device response plist")?;
         let res = plist
             .check_grandslam_error()
             .context("Trusted device 2FA rejected");
@@ -945,7 +944,7 @@ impl AppleAccount {
 
         let checksum = Hmac::<Sha256>::new_from_slice(session_key)
             .context("Failed to create HMAC for app token checksum")
-            .attach_with(|| SensitivePlistAttachment::new(spd.clone()))?
+        ?
             .chain_update("apptokens".as_bytes())
             .chain_update(dsid.as_bytes())
             .chain_update(app.as_bytes())

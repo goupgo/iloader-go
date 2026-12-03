@@ -1,7 +1,9 @@
+#[cfg(not(feature = "wasm"))]
+use super::diagnostics::AppleTransport;
+#[cfg(feature = "wasm")]
 use super::middleware::WasmProxyMiddleware;
 use plist::Dictionary;
 use plist_macro::plist_to_xml_string;
-use plist_macro::pretty_print_dictionary;
 #[cfg(not(feature = "wasm"))]
 use reqwest::Certificate;
 use reqwest::{
@@ -60,24 +62,7 @@ fn provisioning_error_code(body: &[u8]) -> (&'static str, Option<i32>) {
 
     const CODE_KEYS: [&str; 4] = ["ec", "errorCode", "ErrorCode", "code"];
     if let Ok(dict) = plist::from_bytes::<Dictionary>(body) {
-        let response = dict.get("Response").and_then(plist::Value::as_dictionary);
-        let response_status = response
-            .and_then(|dict| dict.get("Status"))
-            .and_then(plist::Value::as_dictionary);
-        let status = dict.get("Status").and_then(plist::Value::as_dictionary);
-        let code = [response_status, status, response, Some(&dict)]
-            .into_iter()
-            .flatten()
-            .find_map(|dict| {
-                CODE_KEYS.iter().find_map(|&key| {
-                    let value = dict.get(key)?;
-                    value
-                        .as_signed_integer()
-                        .and_then(|value| i32::try_from(value).ok())
-                        .or_else(|| value.as_string()?.parse().ok())
-                })
-            });
-        return ("plist", code);
+        return ("plist", apple_error_code(&dict));
     }
 
     if let Ok(json) = serde_json::from_slice::<serde_json::Value>(body) {
@@ -106,10 +91,33 @@ fn provisioning_error_code(body: &[u8]) -> (&'static str, Option<i32>) {
     ("other", None)
 }
 
+#[cfg(not(feature = "wasm"))]
+fn apple_error_code(dict: &Dictionary) -> Option<i32> {
+    const CODE_KEYS: [&str; 4] = ["ec", "errorCode", "ErrorCode", "code"];
+    let response = dict.get("Response").and_then(plist::Value::as_dictionary);
+    let response_status = response
+        .and_then(|dict| dict.get("Status"))
+        .and_then(plist::Value::as_dictionary);
+    let status = dict.get("Status").and_then(plist::Value::as_dictionary);
+    [response_status, status, response, Some(dict)]
+        .into_iter()
+        .flatten()
+        .find_map(|dict| {
+            CODE_KEYS.iter().find_map(|&key| {
+                let value = dict.get(key)?;
+                value
+                    .as_signed_integer()
+                    .and_then(|value| i32::try_from(value).ok())
+                    .or_else(|| value.as_string()?.parse().ok())
+            })
+        })
+}
+
 pub struct GrandSlam {
     pub client: reqwest_middleware::ClientWithMiddleware,
     pub client_info: AnisetteClientInfo,
     url_bag: Dictionary,
+    pub(crate) diagnostic_id: uuid::Uuid,
 }
 
 impl GrandSlam {
@@ -122,21 +130,23 @@ impl GrandSlam {
         debug: bool,
         proxy_url: Option<String>,
     ) -> Result<Self, Report> {
-        let client =
-            Self::build_reqwest_client(debug, proxy_url).context("Failed to build HTTP client")?;
+        let diagnostic_id = uuid::Uuid::new_v4();
+        let client = Self::build_client(debug, proxy_url, diagnostic_id)
+            .context("Failed to build HTTP client")?;
         let base_headers = Self::base_headers(&client_info, false)?;
         let url_bag = Self::fetch_url_bag(&client, base_headers).await?;
         Ok(Self {
             client,
             client_info,
             url_bag,
+            diagnostic_id,
         })
     }
 
     /// Fetch the URL bag from GrandSlam and cache it
     pub async fn fetch_url_bag(
         client: &reqwest_middleware::ClientWithMiddleware,
-        mut base_headers: HeaderMap,
+        base_headers: HeaderMap,
     ) -> Result<Dictionary, Report> {
         debug!("Fetching URL bag from GrandSlam");
         let resp = client
@@ -145,6 +155,8 @@ impl GrandSlam {
             .send()
             .await
             .context("Failed to fetch URL Bag")?
+            .error_for_status()
+            .context("Apple URL Bag request was rejected")?
             .text()
             .await
             .context("Failed to read URL Bag response text")?;
@@ -280,7 +292,7 @@ impl GrandSlam {
             && (result.status().is_client_error() || result.status().is_server_error())
         {
             let diagnostic = finish_provisioning_rejection(result).await;
-            warn!("{diagnostic}");
+            warn!(target: "private_diagnostics", id = %self.diagnostic_id, stage = "device_provisioning_rejected", "{diagnostic}");
             bail!("{diagnostic}");
         }
 
@@ -293,18 +305,19 @@ impl GrandSlam {
             .context("Failed to read grandslam response as text")?;
 
         let dict: Dictionary = plist::from_bytes(resp.as_bytes())
-            .context("Failed to parse grandslam response plist")
-            .attach_with(|| resp.clone())?;
+            .context("Failed to parse grandslam response plist")?;
 
         let response_plist = dict
             .get("Response")
             .and_then(|v| v.as_dictionary())
             .cloned()
-            .ok_or_else(|| {
-                report!("grandslam response missing 'Response'")
-                    .attach(pretty_print_dictionary(&dict))
-            })?;
+            .ok_or_else(|| report!("grandslam response missing 'Response'"))?;
 
+        #[cfg(not(feature = "wasm"))]
+        if let Some(code) = apple_error_code(&dict) {
+            tracing::info!(target: "private_diagnostics", id = %self.diagnostic_id,
+                stage = "apple_response_code", apple_code = code);
+        }
         Ok((response_plist, headers))
     }
 
@@ -344,37 +357,48 @@ impl GrandSlam {
         Ok(headers)
     }
 
-    /// Build a reqwest client with the Apple root certificate
-    ///
-    /// # Arguments
-    /// - `debug`: DANGER, If true, accept invalid certificates and enable verbose connection logging
-    /// # Errors
-    /// Returns an error if the reqwest client cannot be built
     pub fn build_reqwest_client(
-        #[cfg(not(feature = "wasm"))] debug: bool,
-        #[cfg(feature = "wasm")] _debug: bool,
+        debug: bool,
         proxy_url: Option<String>,
     ) -> Result<reqwest_middleware::ClientWithMiddleware, Report> {
-        #[cfg(not(feature = "wasm"))]
-        let cert = Certificate::from_der(APPLE_ROOT)?;
-        #[cfg(not(feature = "wasm"))]
-        let client = ClientBuilder::new()
-            .add_root_certificate(cert)
-            .http1_title_case_headers()
-            .danger_accept_invalid_certs(debug)
-            .connection_verbose(debug)
-            // .pool_max_idle_per_host(0)
-            .build()?;
-        #[cfg(feature = "wasm")]
-        let client = ClientBuilder::new().build()?;
+        Self::build_client(debug, proxy_url, uuid::Uuid::new_v4())
+    }
 
-        let builder = MwClientBuilder::new(client);
-        let builder = if let Some(proxy_url) = proxy_url {
-            builder.with(WasmProxyMiddleware::new(proxy_url))
-        } else {
-            builder
-        };
-        Ok(builder.build())
+    fn build_client(
+        debug: bool,
+        proxy_url: Option<String>,
+        id: uuid::Uuid,
+    ) -> Result<reqwest_middleware::ClientWithMiddleware, Report> {
+        #[cfg(not(feature = "wasm"))]
+        {
+            if debug || proxy_url.is_some() {
+                bail!("Apple authentication requires verified TLS and direct connections");
+            }
+            let cert = Certificate::from_der(APPLE_ROOT)?;
+            let client = ClientBuilder::new()
+                .add_root_certificate(cert)
+                .http1_title_case_headers()
+                .https_only(true)
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(std::time::Duration::from_secs(40))
+                .build()?;
+            Ok(MwClientBuilder::new(client)
+                .with(AppleTransport { id })
+                .build())
+        }
+        #[cfg(feature = "wasm")]
+        {
+            let _ = (debug, id);
+            let client = ClientBuilder::new().build()?;
+            let builder = MwClientBuilder::new(client);
+            let builder = if let Some(proxy_url) = proxy_url {
+                builder.with(WasmProxyMiddleware::new(proxy_url))
+            } else {
+                builder
+            };
+            Ok(builder.build())
+        }
     }
 }
 
@@ -392,7 +416,7 @@ impl GrandSlamErrorChecker for Dictionary {
         if result.get_signed_integer("ec").unwrap_or(0) != 0 {
             bail!(SideloadError::AuthWithMessage(
                 result.get_signed_integer("ec").unwrap_or(-1),
-                result.get_str("em").unwrap_or("Unknown error").to_string(),
+                "Apple rejected the request".to_owned(),
             ))
         }
 

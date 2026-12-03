@@ -15,7 +15,7 @@ mod operation;
 use crate::{
     account::{
         delete_account, delete_app_id, get_certificates, invalidate_account, list_app_ids,
-        logged_in_as, login_new, login_stored, reset_anisette_state, revoke_certificate,
+        logged_in_as, login_new, reset_anisette_state, revoke_certificate,
     },
     device::{
         DeviceInfoMutex, PairingCancelToken, cancel_pairing, list_devices, set_selected_device,
@@ -59,10 +59,10 @@ pub fn run() {
                 .with_writer(file_appender)
                 .with_target(true)
                 .with_ansi(false)
-                .with_filter(tracing_subscriber::filter::LevelFilter::DEBUG);
+                .with_filter(tracing_subscriber::filter::filter_fn(|meta| meta.target() == "private_diagnostics"));
 
             let frontend_layer = logging::FrontendLoggingLayer::new(app.handle().clone())
-                .with_filter(tracing_subscriber::filter::LevelFilter::DEBUG);
+                .with_filter(tracing_subscriber::filter::filter_fn(|meta| meta.target() == "private_diagnostics"));
 
             Registry::default()
                 .with(file_layer)
@@ -107,7 +107,6 @@ pub fn run() {
             login_new,
             invalidate_account,
             logged_in_as,
-            login_stored,
             delete_account,
             list_devices,
             sideload_operation,

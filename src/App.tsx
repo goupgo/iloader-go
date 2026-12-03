@@ -43,16 +43,13 @@ function App() {
 
   const refreshDevicesRef = useRef<(() => void) | null>(null);
 
-  const [noKeyringAvailable, setNoKeyringAvailable] = useState<boolean>(false);
   const { platform } = usePlatform();
 
   const checkKeyring = useCallback(async () => {
     try {
-      let available = await invoke<boolean>("keyring_available");
-      setNoKeyringAvailable(!available);
+      await invoke<boolean>("keyring_available");
     } catch (e) {
       console.error("Unable to check keyring availability:", e);
-      setNoKeyringAvailable(true);
     }
   }, []);
 
@@ -236,7 +233,6 @@ function App() {
               <AppleID
                 loggedInAs={loggedInAs}
                 setLoggedInAs={setLoggedInAs}
-                noKeyringAvailable={noKeyringAvailable}
               />
             </GlassCard>
           </section>
