@@ -1,5 +1,6 @@
 use futures::FutureExt;
 use isideload::{
+    SideloadError,
     anisette::{
         AnisetteClientInfo,
         remote_v3::{ANISETTE_STATE_KEY, RemoteV3AnisetteProvider, WINDOWS_ADI_STATE_KEY},
@@ -123,6 +124,40 @@ fn local_anisette_url(input: &str) -> Result<String, AppError> {
     Ok(format!("http://127.0.0.1:{port}"))
 }
 
+fn apple_auth_error_code(report: &Report) -> Option<i64> {
+    report.iter_reports().find_map(|cause| {
+        match cause.downcast_current_context::<SideloadError>() {
+            Some(SideloadError::AuthWithMessage(code, _)) => Some(*code),
+            _ => None,
+        }
+    })
+}
+
+fn private_sign_in_error(report: Report) -> AppError {
+    match apple_auth_error_code(&report) {
+        Some(-20209) => AppError::AccountLocked(
+            "Apple locked this account for security reasons (-20209). Request account access at iforgot.apple.com."
+                .into(),
+        ),
+        _ => AppError::Auth(
+            "Apple sign-in failed. Open the diagnostic log for the stage and response code."
+                .into(),
+        ),
+    }
+}
+
+fn private_developer_session_error(report: Report) -> AppError {
+    let message = match apple_auth_error_code(&report) {
+        Some(-80046) => {
+            "Apple accepted account sign-in but refused to issue the Xcode session token (-80046). App signing has not started."
+        }
+        _ => {
+            "Apple account sign-in completed, but iLoader could not open the developer session. Open the diagnostic log."
+        }
+    };
+    AppError::Developer(message.into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::local_anisette_url;
@@ -216,20 +251,13 @@ async fn login(
         .err_429_retries(None)
         .login(password, Box::new(tfa_closure))
         .await
-        .map_err(|_| {
-            AppError::Auth(
-                "Apple sign-in failed. Open the diagnostic log for the stage and response code."
-                    .into(),
-            )
-        })?;
+        .map_err(private_sign_in_error)?;
 
     info!(target: "private_diagnostics", stage = "apple_account_signed_in");
 
     let dev_session = DeveloperSession::from_account(&mut account)
         .await
-        .map_err(|_| {
-            AppError::Auth("Apple developer session failed. Open the diagnostic log.".into())
-        })?;
+        .map_err(private_developer_session_error)?;
 
     info!(target: "private_diagnostics", stage = "apple_developer_session_created");
 
