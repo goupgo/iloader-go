@@ -3,6 +3,7 @@ use isideload::{
     anisette::{
         AnisetteClientInfo,
         remote_v3::{ANISETTE_STATE_KEY, RemoteV3AnisetteProvider, WINDOWS_ADI_STATE_KEY},
+        wine_loopback::{WINE_ANISETTE_URL, WineLoopbackProvider},
     },
     auth::apple_account::{AppleAccount, TwoFactorCallbackParams, TwoFactorCallbackResponse},
     dev::{
@@ -190,22 +191,28 @@ async fn login(
 
     info!(target: "private_diagnostics", stage = "local_anisette_selected",
         peer = "local_anisette", url = %anisette_url);
-    let mut provider = RemoteV3AnisetteProvider::default()?
-        .set_storage(create_sideloading_storage(app)?)
-        .set_url(&anisette_url);
-    if anisette_url.trim_end_matches('/') == "http://127.0.0.1:6971" {
-        provider = provider.use_loopback_windows_adi()?;
+    let email = email.to_lowercase();
+    let builder = AppleAccount::builder(&email);
+    let builder = if anisette_url == WINE_ANISETTE_URL {
+        builder.anisette_provider(WineLoopbackProvider::new()?)
     } else {
-        provider = provider.set_client_info_override(Some(AnisetteClientInfo {
-            client_info:
-                "<MacBookPro17,1> <Mac OS X;27.2.1;26B131> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
-                    .to_string(),
-            user_agent: "akd/1.0 CFNetwork/3896.200.61 Darwin/27.2.0".to_string(),
-        }));
-    }
+        let provider = RemoteV3AnisetteProvider::default()?
+            .set_storage(create_sideloading_storage(app)?)
+            .set_url(&anisette_url);
+        let provider = if anisette_url == "http://127.0.0.1:6971" {
+            provider.use_loopback_windows_adi()?
+        } else {
+            provider.set_client_info_override(Some(AnisetteClientInfo {
+                client_info:
+                    "<MacBookPro17,1> <Mac OS X;27.2.1;26B131> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
+                        .to_string(),
+                user_agent: "akd/1.0 CFNetwork/3896.200.61 Darwin/27.2.0".to_string(),
+            }))
+        };
+        builder.anisette_provider(provider)
+    };
 
-    let mut account = AppleAccount::builder(&email.to_lowercase())
-        .anisette_provider(provider)
+    let mut account = builder
         .err_429_retries(None)
         .login(password, Box::new(tfa_closure))
         .await

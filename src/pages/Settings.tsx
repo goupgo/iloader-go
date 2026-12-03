@@ -25,6 +25,7 @@ type SettingsProps = {
 const anisetteOptions = [
   { value: "http://127.0.0.1:6972", label: "Dadoum (WSL)" },
   { value: "http://127.0.0.1:6971", label: "AutoSign Windows ADI (WSL)" },
+  { value: "http://127.0.0.1:6974", label: "Anisette-on-Wine (WSL)" },
 ];
 
 export const Settings = ({

@@ -1,4 +1,6 @@
 pub mod remote_v3;
+#[cfg(not(feature = "wasm"))]
+pub mod wine_loopback;
 
 use crate::auth::grandslam::GrandSlam;
 use plist::Dictionary;
@@ -25,6 +27,7 @@ pub struct AnisetteData {
     _device_description: String,
     device_unique_identifier: String,
     _local_user_id: String,
+    windows_local_user_id: Option<String>,
     generated_at: SystemTime,
 }
 
@@ -33,7 +36,7 @@ impl AnisetteData {
     pub fn get_headers(&self) -> HashMap<String, String> {
         //let dt: DateTime<Utc> = Utc::now().round_subsecs(0);
 
-        HashMap::from_iter([
+        let mut headers = HashMap::from_iter([
             // (
             //     "X-Apple-I-Client-Time".to_string(),
             //     dt.format("%+").to_string().replace("+00:00", "Z"),
@@ -53,7 +56,12 @@ impl AnisetteData {
             //     "X-Mme-Client-Info".to_string(),
             //     self.device_description.clone(),
             // ),
-        ])
+        ]);
+        if let Some(local_user) = &self.windows_local_user_id {
+            headers.insert("X-Apple-I-MD-LU".into(), local_user.clone());
+            headers.insert("X-Apple-I-MD-RINFO".into(), self.routing_info.clone());
+        }
+        headers
     }
 
     pub fn get_header_map(&self) -> Result<HeaderMap, Report> {
