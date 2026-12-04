@@ -14,7 +14,7 @@ use reqwest_middleware::ClientBuilder as MwClientBuilder;
 use rootcause::option_ext::OptionExt;
 use rootcause::prelude::*;
 use serde::Deserialize;
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
 
 use crate::anisette::remote_v3::websocket::AppWebSocket;
 use crate::anisette::{AnisetteClientInfo, AnisetteData, AnisetteProvider};
@@ -110,6 +110,27 @@ impl RemoteV3AnisetteProvider {
         );
     }
 
+    async fn send_diagnosed(
+        &self,
+        path: &'static str,
+        builder: reqwest_middleware::RequestBuilder,
+    ) -> Result<reqwest::Response, Report> {
+        let request = builder.build()?;
+        let server = request.url().host_str().unwrap_or("unavailable");
+        info!(target: "go_diagnostics", server, path, method = %request.method(),
+            scheme = request.url().scheme(), "Anisette HTTP request");
+        let result = self.client.execute(request).await;
+        match &result {
+            Ok(response) => info!(target: "go_diagnostics",
+                server = response.url().host_str().unwrap_or("unavailable"),
+                path, http_status = response.status().as_u16(), "Anisette HTTP response"),
+            Err(_) => {
+                info!(target: "go_diagnostics", path, "Anisette request failed before receiving an HTTP response")
+            }
+        }
+        Ok(result?)
+    }
+
     pub fn set_url(mut self, url: &str) -> RemoteV3AnisetteProvider {
         self.url = url.to_string();
         self
@@ -150,10 +171,9 @@ impl AnisetteProvider for RemoteV3AnisetteProvider {
             self.log_client_info("app_override", client_info_override);
             return Ok(client_info_override.clone());
         }
+        let request = self.client.get(format!("{}/v3/client_info", self.url));
         let info = self
-            .client
-            .get(format!("{}/v3/client_info", self.url))
-            .send()
+            .send_diagnosed("/v3/client_info", request)
             .await
             .context("Failed to request /v3/client_info from anisette server")?
             .error_for_status()
@@ -194,12 +214,16 @@ impl RemoteV3AnisetteProvider {
             body["md_lu"] = serde_json::Value::String(hex::encode(state.get_md_lu()));
         }
 
-        let headers = self
+        info!(target: "go_diagnostics", path = "/v3/get_headers",
+            identifier_present = true, adi_pb_present = true, resync = sim.is_some(),
+            "Anisette request fields");
+        let request = self
             .client
             .post(format!("{}/v3/get_headers", self.url))
             .header(CONTENT_TYPE, "application/json")
-            .body(body.to_string())
-            .send()
+            .body(body.to_string());
+        let headers = self
+            .send_diagnosed("/v3/get_headers", request)
             .await?
             .error_for_status()?
             .json::<AnisetteHeaders>()
@@ -210,21 +234,27 @@ impl RemoteV3AnisetteProvider {
                 machine_id,
                 one_time_password,
                 routing_info,
-            } => Ok(AnisetteDataResponse::Data(AnisetteData {
-                machine_id,
-                one_time_password,
-                routing_info,
-                _device_description: client_info.client_info.clone(),
-                device_unique_identifier: state.get_device_id(),
-                _local_user_id: hex::encode(state.get_md_lu()),
-                generated_at: SystemTime::now(),
-            })),
+            } => {
+                info!(target: "go_diagnostics", path = "/v3/get_headers",
+                    machine_present = !machine_id.is_empty(), otp_present = !one_time_password.is_empty(),
+                    routing_present = !routing_info.is_empty(), "Anisette headers received");
+                Ok(AnisetteDataResponse::Data(AnisetteData {
+                    machine_id,
+                    one_time_password,
+                    routing_info,
+                    _device_description: client_info.client_info.clone(),
+                    device_unique_identifier: state.get_device_id(),
+                    _local_user_id: hex::encode(state.get_md_lu()),
+                    generated_at: SystemTime::now(),
+                }))
+            }
             AnisetteHeaders::GetHeadersError { message } => {
                 if message.contains("-45061") {
                     warn!("Server says anisette not provisioned");
                     return Ok(AnisetteDataResponse::IncorrectlyProvisioned);
                 }
-                Err(report!("Failed to get anisette headers").attach(message))
+                info!(target: "go_diagnostics", path = "/v3/get_headers", "Anisette returned a header error");
+                Err(report!("Failed to get anisette headers"))
             }
         }
     }
@@ -306,7 +336,17 @@ impl RemoteV3AnisetteProvider {
             .replace("https://", "wss://")
             .replace("http://", "ws://");
 
-        debug!("Starting Anisette provisioning");
+        let endpoint = reqwest::Url::parse(&websocket_url).ok();
+        let server = endpoint
+            .as_ref()
+            .and_then(reqwest::Url::host_str)
+            .unwrap_or("unavailable");
+        let scheme = endpoint
+            .as_ref()
+            .map(reqwest::Url::scheme)
+            .unwrap_or("unavailable");
+        info!(target: "go_diagnostics", server, scheme, path = "/v3/provisioning_session",
+            "Anisette WebSocket connecting");
         // let (mut ws_stream, _) = timeout(
         //     Duration::from_secs(30),
         //     tokio_tungstenite::connect_async(&websocket_url),
@@ -318,11 +358,10 @@ impl RemoteV3AnisetteProvider {
         // .context("Failed to connect to provisioning socket")?
         // .context("Failed to connect to provisioning socket")?;
 
-        let mut ws = AppWebSocket::connect(&websocket_url, proxy_url.as_deref())
-            .await
-            .context("Failed to connect to provisioning socket")?;
-
-        debug!("Connected to provisioning socket");
+        let connection = AppWebSocket::connect(&websocket_url, proxy_url.as_deref()).await;
+        info!(target: "go_diagnostics", server, path = "/v3/provisioning_session",
+            connected = connection.is_ok(), "Anisette WebSocket connection result");
+        let mut ws = connection.context("Failed to connect to provisioning socket")?;
 
         loop {
             let Some(msg) = ws.next().await else { continue };
@@ -335,6 +374,8 @@ impl RemoteV3AnisetteProvider {
 
             let provision_msg: ProvisioningMessage = serde_json::from_str(&text)?;
 
+            info!(target: "go_diagnostics", server, stage = provision_msg.stage(),
+                "Anisette WebSocket message");
             match provision_msg {
                 ProvisioningMessage::GiveIdentifier => {
                     ws.send_text(
@@ -346,6 +387,8 @@ impl RemoteV3AnisetteProvider {
                     )
                     .await
                     .context("Failed to send identifier")?;
+                    info!(target: "go_diagnostics", server, fields = "identifier",
+                        "Anisette WebSocket request sent");
                 }
                 ProvisioningMessage::GiveStartProvisioningData => {
                     let body = plist!(dict {
@@ -376,6 +419,8 @@ impl RemoteV3AnisetteProvider {
                     )
                     .await
                     .context("Failed to send start provisioning data")?;
+                    info!(target: "go_diagnostics", server, fields = "spim",
+                        "Anisette WebSocket request sent");
                 }
                 ProvisioningMessage::GiveEndProvisioningData { cpim } => {
                     let body = plist!(dict {
@@ -408,7 +453,9 @@ impl RemoteV3AnisetteProvider {
                         .into(),
                     )
                     .await
-                    .context("Failed to send start provisioning data")?;
+                    .context("Failed to send finish provisioning data")?;
+                    info!(target: "go_diagnostics", server, fields = "ptm,tk",
+                        "Anisette WebSocket request sent");
                 }
                 ProvisioningMessage::ProvisioningSuccess { adi_pb } => {
                     state.adi_pb = Some(BASE64_STANDARD.decode(adi_pb)?);
@@ -420,17 +467,11 @@ impl RemoteV3AnisetteProvider {
                 ProvisioningMessage::InvalidIdentifier => {
                     bail!("Anisette provisioning failed: invalid identifier")
                 }
-                ProvisioningMessage::StartProvisioningError { message } => {
-                    return Err(
-                        report!("Anisette provisioning failed: start provisioning error")
-                            .attach(message),
-                    );
+                ProvisioningMessage::StartProvisioningError => {
+                    bail!("Anisette provisioning failed: start provisioning error")
                 }
-                ProvisioningMessage::EndProvisioningError { message } => {
-                    return Err(
-                        report!("Anisette provisioning failed: end provisioning error")
-                            .attach(message),
-                    );
+                ProvisioningMessage::EndProvisioningError => {
+                    bail!("Anisette provisioning failed: end provisioning error")
                 }
             }
         }
@@ -448,8 +489,23 @@ enum ProvisioningMessage {
     ProvisioningSuccess { adi_pb: String },
     Timeout,
     InvalidIdentifier,
-    StartProvisioningError { message: String },
-    EndProvisioningError { message: String },
+    StartProvisioningError,
+    EndProvisioningError,
+}
+
+impl ProvisioningMessage {
+    fn stage(&self) -> &'static str {
+        match self {
+            Self::GiveIdentifier => "identifier_required",
+            Self::GiveStartProvisioningData => "spim_required",
+            Self::GiveEndProvisioningData { .. } => "cpim_received",
+            Self::ProvisioningSuccess { .. } => "adi_pb_received",
+            Self::Timeout => "timeout",
+            Self::InvalidIdentifier => "invalid_identifier",
+            Self::StartProvisioningError => "start_error",
+            Self::EndProvisioningError => "finish_error",
+        }
+    }
 }
 
 #[derive(Deserialize)]

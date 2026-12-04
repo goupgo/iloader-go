@@ -48,14 +48,14 @@ impl GrandSlam {
     /// Fetch the URL bag from GrandSlam and cache it
     pub async fn fetch_url_bag(
         client: &reqwest_middleware::ClientWithMiddleware,
-        mut base_headers: HeaderMap,
+        base_headers: HeaderMap,
     ) -> Result<Dictionary, Report> {
         debug!("Fetching URL bag from GrandSlam");
-        let resp = client
-            .get(URL_BAG)
-            .headers(base_headers)
-            .send()
-            .await
+        let request = client.get(URL_BAG).headers(base_headers).build()?;
+        diagnostics::request("lookup", &request, None);
+        let result = client.execute(request).await;
+        diagnostics::transport("lookup", &result);
+        let resp = result
             .context("Failed to fetch URL Bag")?
             .text()
             .await
@@ -134,6 +134,18 @@ impl GrandSlam {
         Ok(builder)
     }
 
+    pub(super) async fn send_diagnosed(
+        &self,
+        stage: &str,
+        builder: reqwest_middleware::RequestBuilder,
+    ) -> Result<reqwest::Response, Report> {
+        let request = builder.build().context("Failed to build Apple request")?;
+        diagnostics::request(stage, &request, None);
+        let result = self.client.execute(request).await;
+        diagnostics::transport(stage, &result);
+        Ok(result?)
+    }
+
     pub async fn plist_request(
         &self,
         url: &str,
@@ -151,9 +163,9 @@ impl GrandSlam {
             .body(plist_to_xml_string(body))
             .build()
             .context("Failed to build grandslam request")?;
-        let stage = diagnostics::stage(body);
+        let stage = diagnostics::stage(request.url(), body);
         if let Some(stage) = stage {
-            diagnostics::request(stage, &request, body);
+            diagnostics::request(stage, &request, Some(body));
         }
 
         let result = self.client.execute(request).await;
@@ -182,9 +194,15 @@ impl GrandSlam {
             }
         }
 
+        if let Err(error) = result.error_for_status_ref() {
+            #[cfg(not(feature = "wasm"))]
+            if let Some(stage) = stage {
+                diagnostics::http_error(stage, result).await;
+            }
+            return Err(error).context("Received error response from grandslam")?;
+        }
+
         let resp = result
-            .error_for_status()
-            .context("Received error response from grandslam")?
             .text()
             .await
             .context("Failed to read grandslam response as text")?;

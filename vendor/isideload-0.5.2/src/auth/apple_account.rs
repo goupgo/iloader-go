@@ -383,10 +383,12 @@ impl AppleAccount {
             .grandslam_client
             .get_url("trustedDeviceSecondaryAuth")?;
 
-        self.grandslam_client
+        let request = self
+            .grandslam_client
             .get(&request_code_url)?
-            .headers(self.build_2fa_headers(&anisette_data).await?)
-            .send()
+            .headers(self.build_2fa_headers(&anisette_data).await?);
+        self.grandslam_client
+            .send_diagnosed("device_2fa_send", request)
             .await
             .context("Failed to request trusted device 2fa")?
             .error_for_status()
@@ -406,12 +408,14 @@ impl AppleAccount {
 
         let submit_code_url = self.grandslam_client.get_url("validateCode")?;
 
-        let res = self
+        let request = self
             .grandslam_client
             .get(&submit_code_url)?
             .headers(self.build_2fa_headers(&anisette_data).await?)
-            .header("security-code", code)
-            .send()
+            .header("security-code", code);
+        let res = self
+            .grandslam_client
+            .send_diagnosed("device_2fa_verify", request)
             .await
             .context("Failed to submit trusted device 2fa code")?
             .error_for_status()
@@ -421,8 +425,8 @@ impl AppleAccount {
             .context("Failed to read trusted device 2FA response text")?;
 
         let plist: Dictionary = plist::from_bytes(res.as_bytes())
-            .context("Failed to parse trusted device response plist")
-            .attach_with(|| res.clone())?;
+            .context("Failed to parse trusted device response plist")?;
+        super::diagnostics::response("device_2fa_verify", &plist);
         let res = plist
             .check_grandslam_error()
             .context("Trusted device 2FA rejected");
@@ -477,12 +481,14 @@ impl AppleAccount {
             "mode": "sms"
         });
 
-        let res = self
+        let request = self
             .grandslam_client
             .put_sms("https://gsa.apple.com/auth/verify/phone")?
             .headers(self.build_2fa_headers(&anisette_data).await?)
-            .body(send_body.to_string())
-            .send()
+            .body(send_body.to_string());
+        let res = self
+            .grandslam_client
+            .send_diagnosed("sms_send", request)
             .await
             .context("Failed to request SMS 2FA")?;
 
@@ -503,6 +509,8 @@ impl AppleAccount {
                 info!("SMS 2FA challenge already active, proceeding to verification");
             }
             SmsSendOutcome::ServiceError(error) => {
+                let apple_code = error.code.parse::<i64>().ok();
+                info!(target: "go_diagnostics", stage = "sms_send", ?apple_code, "Apple SMS response");
                 if error.code == "-28248" {
                     warn!("{} - {}", error.title, error.message);
                     self.last_error = format!("{} - {}", error.title, error.message).into();
@@ -547,12 +555,14 @@ impl AppleAccount {
             "mode": "sms"
         });
 
-        let res = self
+        let request = self
             .grandslam_client
             .post_sms("https://gsa.apple.com/auth/verify/phone/securitycode")?
             .headers(self.build_2fa_headers(&anisette_data).await?)
-            .body(body.to_string())
-            .send()
+            .body(body.to_string());
+        let res = self
+            .grandslam_client
+            .send_diagnosed("sms_verify", request)
             .await
             .context("Failed to submit SMS 2FA code")?;
 
@@ -564,6 +574,8 @@ impl AppleAccount {
         if !status.is_success() {
             // try to parse as json, if it fails, just bail with the text
             let error = Self::parse_sms_error(text, status.as_u16())?;
+            let apple_code = error.code.parse::<i64>().ok();
+            info!(target: "go_diagnostics", stage = "sms_verify", ?apple_code, "Apple SMS response");
 
             if error.code == "-21669" {
                 // Incorrect Verification Code, let the user try again
@@ -647,13 +659,8 @@ impl AppleAccount {
     }
 
     fn parse_sms_error(text: String, status: u16) -> Result<SMSTwoFactorError, Report> {
-        Self::parse_sms_service_error(&text).ok_or_else(|| {
-            report!(
-                "SMS 2FA code submission failed with http status {}: {}",
-                status,
-                text
-            )
-        })
+        Self::parse_sms_service_error(&text)
+            .ok_or_else(|| report!("SMS 2FA code submission failed with HTTP status {}", status))
     }
 
     async fn update_trusted_numbers(&mut self) {
@@ -678,11 +685,13 @@ impl AppleAccount {
             .await
             .context("Failed to get anisette data for 2FA")?;
 
-        let res = self
+        let request = self
             .grandslam_client
             .get_sms("https://gsa.apple.com/auth")?
-            .headers(self.build_2fa_headers(&anisette_data).await?)
-            .send()
+            .headers(self.build_2fa_headers(&anisette_data).await?);
+        let res = self
+            .grandslam_client
+            .send_diagnosed("sms_trusted_numbers", request)
             .await?;
 
         let status = res.status().as_u16();
@@ -703,10 +712,13 @@ impl AppleAccount {
             return Ok(numbers);
         }
 
+        let apple_code =
+            Self::parse_sms_service_error(&text).and_then(|error| error.code.parse::<i64>().ok());
+        info!(target: "go_diagnostics", stage = "sms_trusted_numbers", ?apple_code, "Apple SMS response");
         bail!(
-            "Failed to retrieve trusted phone numbers (status {}): {}",
+            "Failed to retrieve trusted phone numbers (HTTP {}, Apple code {:?})",
             status,
-            text
+            apple_code
         );
     }
 
