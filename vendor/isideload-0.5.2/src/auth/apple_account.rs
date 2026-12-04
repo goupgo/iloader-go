@@ -44,7 +44,7 @@ pub enum LoginState {
     LoggedIn,
     NeedsDevice2FA,
     NeedsDevice2FAVerification,
-    NeedsSMS2FA(u32),
+    NeedsSMS2FA(Option<u32>),
     NeedsSMS2FAVerification(u32),
     NeedsUnknown2FA,
     NeedsExtraStep(String),
@@ -258,9 +258,16 @@ impl AppleAccount {
                         }
                     }
                 }
-                LoginState::NeedsSMS2FA(id) => {
+                LoginState::NeedsSMS2FA(selected_id) => {
                     self.update_trusted_numbers().await;
-                    info!("SMS 2FA required");
+                    let id = match selected_id {
+                        Some(id) => id,
+                        None => Self::default_sms_number(
+                            self.trusted_phone_numbers.as_deref().unwrap_or_default(),
+                        )?,
+                    };
+                    info!(target: "go_diagnostics", stage = "sms_send", selected_explicitly = selected_id.is_some(),
+                        "Selected a trusted phone number for SMS");
                     self.login_state = self
                         .send_sms_2fa(id)
                         .await
@@ -287,7 +294,7 @@ impl AppleAccount {
                             self.login_state = self.select_number(selected_number_id)?;
                         }
                         TwoFactorCallbackResponse::ResendCode => {
-                            self.login_state = LoginState::NeedsSMS2FA(id);
+                            self.login_state = LoginState::NeedsSMS2FA(Some(id));
                         }
                         TwoFactorCallbackResponse::SendToDevices => {
                             self.login_state = LoginState::NeedsDevice2FA;
@@ -503,10 +510,11 @@ impl AppleAccount {
 
         match Self::classify_sms_send_response(status.as_u16(), &text, id)? {
             SmsSendOutcome::Sent => {
-                info!("SMS 2FA request sent");
+                info!(target: "go_diagnostics", stage = "sms_send", outcome = "accepted", "Apple accepted the SMS request");
             }
             SmsSendOutcome::ActiveChallenge => {
-                info!("SMS 2FA challenge already active, proceeding to verification");
+                info!(target: "go_diagnostics", stage = "sms_send", outcome = "active_challenge",
+                    "SMS 2FA challenge already active, proceeding to verification");
             }
             SmsSendOutcome::ServiceError(error) => {
                 let apple_code = error.code.parse::<i64>().ok();
@@ -628,11 +636,9 @@ impl AppleAccount {
             return Ok(SmsSendOutcome::ActiveChallenge);
         }
 
-        bail!(
-            "SMS 2FA request failed with http status {}: {}",
-            status,
-            text
-        );
+        info!(target: "go_diagnostics", stage = "sms_send", outcome = "unrecognized_response",
+            http_status = status, "Apple returned an unrecognized SMS response");
+        bail!("SMS 2FA request failed with HTTP status {}", status);
     }
 
     fn parse_sms_service_error(text: &str) -> Option<SMSTwoFactorError> {
@@ -722,11 +728,27 @@ impl AppleAccount {
         );
     }
 
+    fn default_sms_number(numbers: &[TrustedNumber]) -> Result<u32, Report> {
+        match numbers {
+            [number] => Ok(number.id),
+            [] => bail!("Apple did not provide a trusted phone number for SMS"),
+            _ => numbers
+                .iter()
+                .find(|number| number.id == 1)
+                .map(|number| number.id)
+                .ok_or_else(|| {
+                    report!(
+                        "Apple listed multiple trusted phone numbers without the default SMS option"
+                    )
+                }),
+        }
+    }
+
     fn select_number(&self, selected_number_id: u32) -> Result<LoginState, Report> {
         let numbers = self.trusted_phone_numbers.clone().unwrap_or_default();
         if let Some(number) = numbers.iter().find(|n| n.id == selected_number_id) {
             debug!("Trusted number selected");
-            return Ok(LoginState::NeedsSMS2FA(number.id));
+            return Ok(LoginState::NeedsSMS2FA(Some(number.id)));
         }
         bail!("Selected trusted number ID not found in trusted numbers");
     }
@@ -901,9 +923,7 @@ impl AppleAccount {
         if let Some(plist::Value::String(s)) = status.get("au") {
             return Ok(match s.as_str() {
                 "trustedDeviceSecondaryAuth" => LoginState::NeedsDevice2FA,
-                "secondaryAuth" => LoginState::NeedsSMS2FA(
-                    1, /* Just start by trying 1, user can correct after */
-                ),
+                "secondaryAuth" => LoginState::NeedsSMS2FA(None),
                 "repair" => LoginState::LoggedIn, // Just means that you don't have 2FA set up
                 unknown => LoginState::NeedsExtraStep(unknown.to_string()),
             });
@@ -1169,5 +1189,65 @@ fn censor_email(email: &str) -> String {
         }
     } else {
         "***".to_string()
+    }
+}
+
+#[cfg(test)]
+mod sms_tests {
+    use super::*;
+
+    fn trusted_number(id: u32) -> TrustedNumber {
+        TrustedNumber {
+            number_with_dial_code: "redacted".into(),
+            last_two_digits: "00".into(),
+            push_mode: "sms".into(),
+            id,
+        }
+    }
+
+    #[test]
+    fn selects_the_only_trusted_number_returned_by_apple() {
+        assert_eq!(
+            AppleAccount::default_sms_number(&[trusted_number(2)]).unwrap(),
+            2
+        );
+        assert_eq!(
+            AppleAccount::default_sms_number(&[trusted_number(3), trusted_number(1)]).unwrap(),
+            1
+        );
+        assert!(AppleAccount::default_sms_number(&[]).is_err());
+        assert!(AppleAccount::default_sms_number(&[trusted_number(2), trusted_number(3)]).is_err());
+    }
+
+    #[test]
+    fn sms_412_requires_the_requested_number_and_redacts_failures() {
+        let number = serde_json::to_value(trusted_number(2)).unwrap();
+        let challenge = serde_json::json!({
+            "mode": "sms",
+            "type": "verification",
+            "authenticationType": "hsa2",
+            "phoneNumber": {"nonFTEU": false},
+            "trustedPhoneNumbers": [number.clone()],
+            "trustedPhoneNumber": number,
+            "securityCode": {
+                "length": 6,
+                "tooManyCodesSent": false,
+                "tooManyCodesValidated": false,
+                "securityCodeLocked": false,
+                "securityCodeCooldown": false
+            },
+            "recoveryUrl": "https://example.invalid/?account=private@example.invalid"
+        });
+        let body = challenge.to_string();
+        assert!(matches!(
+            AppleAccount::classify_sms_send_response(412, &body, 2),
+            Ok(SmsSendOutcome::ActiveChallenge)
+        ));
+        let error = AppleAccount::classify_sms_send_response(412, &body, 1).unwrap_err();
+        assert!(!error.to_string().contains("private@example.invalid"));
+
+        let mut blocked = challenge;
+        blocked["securityCode"]["securityCodeLocked"] = serde_json::json!(true);
+        assert!(AppleAccount::classify_sms_send_response(412, &blocked.to_string(), 2).is_err());
     }
 }
